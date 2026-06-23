@@ -5,4 +5,5 @@ __pycache__/
 
 # Generated Datasets & Renders
 test_output/
+output/
 *.png
