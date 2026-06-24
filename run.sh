@@ -1,67 +1,63 @@
 #!/usr/bin/env bash
-# End-to-end offline dataset rendering for the STROP temporal-consistency study.
+# Offline dataset rendering for the STROP temporal-consistency study, using uv.
+#
+# One-time setup:
+#   uv sync
+#   uv run blenderproc quickstart   # downloads Blender 4.2.1 once
+#
+# All scene/camera/render parameters live in config.yaml.
 #
 # Usage:
-#   ./run.sh build                 # build the docker image (once)
-#   ./run.sh null                  # render the null-floor set (Stage 0)
-#   ./run.sh plan                  # generate the main transition plan (host, fast)
-#   ./run.sh render                # render the main dataset (slow, in container)
-#   ./run.sh render-shard 0 4      # render shard 0 of 4 (parallel containers)
-#
-# The sampler runs on the HOST (pure Python, no Blender). Only rendering needs the
-# container. Outputs land in ./output/ on the host via a bind mount.
+#   ./run.sh plan [N]              # generate transition plan -> output/plan.json
+#   ./run.sh render                # render -> output/data/run_<timestamp>/
+#   ./run.sh render-shard 0 4      # render shard 0 of 4 (parallel processes)
+#   ./run.sh null                  # null-floor set -> output/data_null/run_<ts>/
 
 set -euo pipefail
-IMG=clevr-gen
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${ROOT}/output"
+CONFIG="${STROP_CONFIG:-${ROOT}/config.yaml}"
 mkdir -p "${OUT}"
+cd "${ROOT}"
 
 case "${1:-}" in
-  build)
-    docker build -t "${IMG}" "${ROOT}"
-    ;;
-
-  null)
-    # Stage 0: characterize render noise. Repeat one scene; jitter the render seed.
-    python3 "${ROOT}/dataset/make_null_plan.py" --out "${OUT}/null_plan.json" --repeats 8
-    docker run --rm -v "${OUT}:/workspace/output" "${IMG}" \
-      blenderproc run dataset/render_dataset.py -- \
-        --plan output/null_plan.json --out output/data_null --jitter-render-noise
-    echo "Now run the noise analysis (Stage 0) on output/data_null/."
-    ;;
-
   plan)
-    python3 "${ROOT}/dataset/sampler.py" \
-      --out "${OUT}/plan.json" \
-      --n-trajectories "${2:-2000}" \
-      --traj-min 4 --traj-max 8 --n-min 3 --n-max 10 \
-      --edit-weights "null:0.15,pose:0.40,attribute:0.25,add:0.10,remove:0.10" \
-      --split-sizes "${3:-train:0.8,val:0.1,test:0.1}"
+    # N (optional) overrides n_trajectories in the config.
+    EXTRA=""
+    [ -n "${2:-}" ] && EXTRA="--n-trajectories ${2}"
+    uv run python dataset/sampler.py --config "${CONFIG}" --out "${OUT}/plan.json" ${EXTRA}
     ;;
 
   render)
-    docker run --rm -v "${OUT}:/workspace/output" "${IMG}" \
-      blenderproc run dataset/render_dataset.py \
-        --plan output/plan.json \
-        --out output/data
+    # camera/samples/seed all come from the plan's embedded config.
+    uv run blenderproc run dataset/render_dataset.py -- \
+      --plan "${OUT}/plan.json" --out "${OUT}/data"
     ;;
 
   render-shard)
-    # $2 = shard index, $3 = number of shards. Each container renders a strided slice
-    # via --start; combine with --limit for a contiguous block instead if preferred.
     SHARD="${2:?shard index}"; NSHARD="${3:?num shards}"
-    NFRAMES=$(python3 -c "import json;print(len(json.load(open('${OUT}/plan.json'))['frames']))")
+    NFRAMES=$(uv run python -c "import json;print(len(json.load(open('${OUT}/plan.json'))['frames']))")
     PER=$(( (NFRAMES + NSHARD - 1) / NSHARD ))
     START=$(( SHARD * PER ))
-    docker run --rm -v "${OUT}:/workspace/output" "${IMG}" \
-      blenderproc run dataset/render_dataset.py \
-        --plan output/plan.json --out output/data --start "${START}" --limit "${PER}"
+    # NOTE: shards must share ONE run dir. Create it once, pass via --run-dir.
+    : "${RUN_DIR:?set RUN_DIR to a shared run directory for all shards, e.g. output/data/run_manual}"
+    uv run blenderproc run dataset/render_dataset.py -- \
+      --plan "${OUT}/plan.json" --out "${OUT}/data" --run-dir "${RUN_DIR}" \
+      --start "${START}" --limit "${PER}"
+    ;;
+
+  null)
+    uv run python dataset/make_null_plan.py --config "${CONFIG}" \
+      --out "${OUT}/null_plan.json" --repeats 8
+    uv run blenderproc run dataset/render_dataset.py -- \
+      --plan "${OUT}/null_plan.json" --out "${OUT}/data_null" --jitter-render-noise
+    echo "Now run the Stage 0 noise analysis on the new run dir under ${OUT}/data_null/."
     ;;
 
   *)
-    echo "usage: $0 {build|null|plan [N] [SPLITS]|render|render-shard IDX N}"
-    echo "  SPLITS e.g. 'train:0.8,val:0.1,test:0.1'"
+    echo "usage: $0 {plan [N]|render|render-shard IDX N|null}"
+    echo "  parameters live in config.yaml (or \$STROP_CONFIG)"
+    echo "  render-shard: set RUN_DIR to a shared dir across shards"
     exit 1
     ;;
 esac

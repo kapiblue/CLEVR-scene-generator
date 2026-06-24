@@ -3,9 +3,9 @@
 Offline renderer for paired CLEVR-style frames, built on top of
 [`cinnmnm/SceneGenerator`](https://github.com/cinnmnm/SceneGenerator).
 
-Drop the `dataset/` folder and `run.sh` into a clone of that repo (they sit
-alongside `src/`, `templates/`, `Dockerfile`). Then rebuild the image so the new
-files are copied in.
+Drop the `dataset/` folder, `run.sh`, `pyproject.toml`, and `INSTALL.md` into a
+clone (or fork) of that repo, alongside `src/` and `templates/`. Then `uv sync`
+(see `INSTALL.md`). The `Dockerfile` from the original repo is no longer used.
 
 ## Why these scripts exist (the one-init constraint)
 
@@ -30,28 +30,83 @@ the original `renderer_adapter.py`.
   already on disk). `--start`/`--limit` allow sharding across parallel containers.
 - `dataset/make_null_plan.py` — emits a one-scene-repeated plan for the render-noise
   floor (Stage 0).
-- `run.sh` — wraps the Docker workflow.
+- `config.yaml` — single source of truth: object sizes, scene counts, separation,
+  edit weights, splits, camera (extrinsics + intrinsics), and render settings. Both
+  the sampler and renderer read it, and it is snapshotted into every plan.
+- `dataset/sceneconfig.py` — shared config loader + camera projection / object
+  visibility test, imported by both sampler and renderer so optics never diverge.
+- `run.sh` — wraps the uv workflow (`uv run ...`).
 
 ## Workflow
 
-```bash
-./run.sh build                 # build image (rebuild after editing dataset/*)
+All parameters live in `config.yaml` (or `$STROP_CONFIG`). Setup is via **uv** — see
+`INSTALL.md`. BlenderProc renders inside its own Blender 4.2.1; the sampler runs in
+the venv.
 
-# Stage 0 — render-noise floor: render ONE scene 8x with a jittered render seed
-./run.sh null                  # -> output/data_null/  (then run your noise analysis)
+```bash
+uv sync                            # one-time
+uv run blenderproc quickstart      # one-time: download Blender 4.2.1
+
+# Stage 0 — render-noise floor
+./run.sh null                      # -> output/data_null/run_<timestamp>/
 
 # Main dataset
-./run.sh plan 2000             # host-side, fast: -> output/plan.json (~12k frames)
-./run.sh render                # in container, slow: -> output/data/
+./run.sh plan 2000                 # host-side -> output/plan.json
+./run.sh render                    # -> output/data/run_<timestamp>/
 
-# Parallel rendering across 4 containers:
-./run.sh render-shard 0 4 &
-./run.sh render-shard 1 4 &
-./run.sh render-shard 2 4 &
-./run.sh render-shard 3 4 &
+# Parallel rendering: all shards share ONE run dir
+RUN_DIR=output/data/run_manual ./run.sh render-shard 0 4 &
+RUN_DIR=output/data/run_manual ./run.sh render-shard 1 4 &
+RUN_DIR=output/data/run_manual ./run.sh render-shard 2 4 &
+RUN_DIR=output/data/run_manual ./run.sh render-shard 3 4 &
+wait
 ```
 
-Outputs land in `./output/` on the host via a bind mount.
+Each render creates a fresh timestamped run dir under `output/data/`, partitioned
+on disk into `train/`, `val/`, and `test/` subdirs (a frame is written to the subdir
+matching its `split`). The run dir also holds a copy of the plan (`dataset_plan.json`)
+and a `render_manifest.json` recording the exact samples/seed/camera used:
+
+```
+output/data/run_<timestamp>/
+  train/   t000000_f000.png  t000000_f000_metadata.json  ...
+  val/     ...
+  test/    ...
+  dataset_plan.json
+  render_manifest.json
+```
+
+### Changing parameters
+
+Edit `config.yaml`. Object count range is `scene.n_min`/`scene.n_max` (currently
+1-7). To shrink the largest objects, lower `attributes.sizes.large`. Colors are a
+name->RGBA map under `attributes.colors` — add a color in ONE place and both the
+sampler and renderer pick it up; the renderer asserts every color used has an RGB
+entry, so a typo fails loudly rather than rendering white. Keep colors perceptually
+distinct (not a fine gradient) so the dedup signature and attribute analyses stay
+meaningful.
+To change how spread out scenes are, adjust `scene.sep_margin`. Camera optics
+(`camera.lens_mm`, `sensor_width_mm`, extrinsics) are used by BOTH the visibility
+test and the render, so they can't drift apart. After any change, **regenerate the
+plan** (`./run.sh plan`) and render into a fresh run dir.
+
+### Objects fully in frame
+
+Placement is not a fixed rectangle — the visible ground region is a perspective
+trapezoid. The sampler projects each object's bounding extent (base + top, accounting
+for height) through the configured camera and rejects any placement / pose / size
+edit that would clip. `verify_no_leak` asserts every object in every frame projects
+fully in-frame, so off-frame objects fail at generation time, not by eye.
+
+### Speeding up generation
+
+Rendering dominates wall-clock. Options, roughly by impact:
+- **GPU**: enable Cycles GPU if available (often 5-20x). 
+- **Fewer samples**: lower `render.samples` (512 -> 128 or 64) for non-final passes;
+  characterize the null floor at whatever sample count you train on.
+- **Shard** across processes (`render-shard`); scales near-linearly on multi-core.
+- **Cache DINO features** once rendered so training never re-runs the ViT (the
+  biggest *downstream* speedup).
 
 ## Determinism / the null floor
 

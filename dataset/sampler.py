@@ -21,27 +21,73 @@ between frames for the position-aligned vs. set-based program-ID metrics.
 import argparse
 import hashlib
 import json
+import logging
 import math
+import os
 import random
+import sys
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 
-# ---- CLEVR attribute vocabulary (matches renderer_adapter.color_map + templates) ----
-COLORS = ["gray", "red", "blue", "green", "brown", "purple", "cyan", "yellow"]
-SHAPES = ["cube", "sphere", "cylinder"]
-MATERIALS = ["Metal", "Rubber"]
-SIZES = {"small": 0.5, "large": 0.8}        # name -> scale used by the renderer
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sceneconfig as sc
 
-# Ground-plane placement bounds (x, y). CLEVR-ish tabletop.
-XY_MIN, XY_MAX = -2.6, 2.6
-# Non-overlap is enforced as a SIZE-AWARE pairwise minimum center-to-center
-# distance: dist(a, b) >= radius(a) + radius(b) + SEP_MARGIN.
-#   - size is the object scale (small=0.5, large=0.8); we use it directly as the
-#     footprint radius. This is conservative for cubes (rendered at size/sqrt(2))
-#     and matches spheres/cylinders, so objects never interpenetrate.
-#   - SEP_MARGIN adds a visible gap so adjacent objects don't merely touch.
+log = logging.getLogger("strop.sampler")
+
+
+def _progress(iterable, total=None, desc=""):
+    """tqdm progress bar if available, else a plain iterator."""
+    try:
+        from tqdm import tqdm
+        return tqdm(iterable, total=total, desc=desc, unit="traj")
+    except Exception:
+        return iterable
+
+
+def setup_logging(logfile=None, level=logging.INFO):
+    handlers = [logging.StreamHandler()]
+    if logfile:
+        handlers.append(logging.FileHandler(logfile))
+    logging.basicConfig(
+        level=level, handlers=handlers,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        force=True)
+
+# ---- module-level parameters, populated from config by configure() ----
+# Defaults mirror config.yaml so importing the module before configure() still works
+# for unit tests, but the CLI always calls configure() with the real config.
+COLORS: list = ["gray", "red", "blue", "green", "brown", "purple", "cyan", "yellow"]
+SHAPES: list = ["cube", "sphere", "cylinder"]
+MATERIALS: list = ["Metal", "Rubber"]
+SIZES: dict = {"small": 0.5, "large": 0.8}
+PLACEMENT_BOX = {"x_min": -4.0, "x_max": 4.0, "y_min": -4.0, "y_max": 4.0}
 SEP_MARGIN = 0.35
+POSE_MIN_DELTA = 0.4
+POSE_MAX_DELTA = 0.6
 MAX_PLACEMENT_TRIES = 200
+SIG_POS_GRID = 0.5
+CAMERA = None          # sceneconfig.Camera, set by configure()
+CONFIG = None          # full config dict
+
+
+def configure(cfg: dict):
+    """Populate module globals from a loaded config dict."""
+    global COLORS, SHAPES, MATERIALS, SIZES, PLACEMENT_BOX, SEP_MARGIN
+    global POSE_MAX_DELTA, POSE_MIN_DELTA, MAX_PLACEMENT_TRIES, SIG_POS_GRID, CAMERA, CONFIG
+    CONFIG = cfg
+    a = cfg["attributes"]
+    COLORS = list(a["colors"].keys())   # colors is a name->RGBA dict in config
+    SHAPES = list(a["shapes"])
+    MATERIALS = list(a["materials"])
+    SIZES = dict(a["sizes"])
+    s = cfg["scene"]
+    SEP_MARGIN = s["sep_margin"]
+    POSE_MAX_DELTA = s["pose_max_delta"]
+    POSE_MIN_DELTA = s.get("pose_min_delta", 0.15)
+    MAX_PLACEMENT_TRIES = s["max_placement_tries"]
+    SIG_POS_GRID = s["sig_pos_grid"]
+    PLACEMENT_BOX = dict(cfg["placement_box"])
+    CAMERA = sc.Camera(cfg["camera"])
 
 
 def _radius(size: float) -> float:
@@ -51,10 +97,6 @@ def _radius(size: float) -> float:
 
 def _min_sep(size_a: float, size_b: float) -> float:
     return _radius(size_a) + _radius(size_b) + SEP_MARGIN
-
-# Position quantization (grid cells) used only for the structural near-duplicate
-# signature, NOT for rendering. Coarser grid -> more aggressive dedup.
-SIG_POS_GRID = 0.5
 
 
 def scene_signature(objects: List[dict]) -> str:
@@ -109,31 +151,53 @@ def _sep_ok(x: float, y: float, size: float, objs: List[Obj]) -> bool:
     return True
 
 
-def _sample_xy(objs: List[Obj], size: float, rng: random.Random) -> Optional[tuple]:
+def _sample_xy(objs: List[Obj], size: float, shape: str, rng: random.Random) -> Optional[tuple]:
+    """Sample (x,y) within the placement box that (a) clears all objs by the
+    size-aware separation AND (b) projects fully inside the camera frame.
+
+    Rounds the candidate to the stored precision (3dp) BEFORE checking, so the
+    validated position is exactly the one written to the plan (no unrounded/rounded
+    visibility gap, which can clip far-from-camera objects after rounding)."""
+    box = PLACEMENT_BOX
     for _ in range(MAX_PLACEMENT_TRIES):
-        x = rng.uniform(XY_MIN, XY_MAX)
-        y = rng.uniform(XY_MIN, XY_MAX)
-        if _sep_ok(x, y, size, objs):
-            return x, y
+        x = round(rng.uniform(box["x_min"], box["x_max"]), 3)
+        y = round(rng.uniform(box["y_min"], box["y_max"]), 3)
+        if not _sep_ok(x, y, size, objs):
+            continue
+        if CAMERA is not None and not CAMERA.object_fully_visible(x, y, size, shape):
+            continue
+        return x, y
     return None
 
 
-def _new_object(objs: List[Obj], rng: random.Random, oid: str) -> Optional[Obj]:
-    # Pick size FIRST: the required separation depends on it, so position must be
-    # sampled against the chosen size.
+def _visible(x: float, y: float, size: float, shape: str) -> bool:
+    return CAMERA is None or CAMERA.object_fully_visible(x, y, size, shape)
+
+
+def _sample_rotation(shape: str, rng: random.Random) -> List[float]:
+    """Random z-rotation, except spheres (rotation is visually meaningless)."""
+    if shape == "sphere":
+        return [0.0, 0.0, 0.0]
+    return [0.0, 0.0, round(rng.uniform(0, 360), 1)]
+
+
+def _new_object(objs, rng, oid):
+    # Pick size and shape FIRST: separation depends on size, visibility depends on
+    # both, so position must be sampled against the chosen size+shape.
     size_name = rng.choice(list(SIZES.keys()))
     size = SIZES[size_name]
-    xy = _sample_xy(objs, size, rng)
+    shape = rng.choice(SHAPES)
+    xy = _sample_xy(objs, size, shape, rng)
     if xy is None:
         return None
     return Obj(
         id=oid,
-        shape=rng.choice(SHAPES),
+        shape=shape,
         color=rng.choice(COLORS),
         size=size,
         material=rng.choice(MATERIALS),
         position=[round(xy[0], 3), round(xy[1], 3), 0.0],
-        rotation=[0.0, 0.0, round(rng.uniform(0, 360), 1)],
+        rotation=_sample_rotation(shape, rng),
     )
 
 
@@ -156,26 +220,38 @@ def edit_null(objs, rng, id_counter):
     return [Obj(**asdict(o)) for o in objs], {"type": "null", "object_id": None, "detail": {}}
 
 
-def edit_pose(objs, rng, id_counter, max_delta=0.6, rotate=True):
+def edit_pose(objs, rng, id_counter, max_delta=None, rotate=True):
     if not objs:
         return None
+    if max_delta is None:
+        max_delta = POSE_MAX_DELTA
     idx = rng.randrange(len(objs))
     target = objs[idx]
     others = [o for i, o in enumerate(objs) if i != idx]
-    # try a small displacement that keeps separation
+    box = PLACEMENT_BOX
+    # try a small displacement that keeps separation AND stays fully in frame
     for _ in range(MAX_PLACEMENT_TRIES):
         ang = rng.uniform(0, 2 * math.pi)
-        r = rng.uniform(0.15, max_delta)
-        nx = min(max(target.position[0] + r * math.cos(ang), XY_MIN), XY_MAX)
-        ny = min(max(target.position[1] + r * math.sin(ang), XY_MIN), XY_MAX)
-        if _sep_ok(nx, ny, target.size, others):
-            new = [Obj(**asdict(o)) for o in objs]
-            old_pos = list(new[idx].position)
-            new[idx].position = [round(nx, 3), round(ny, 3), 0.0]
-            if rotate:
-                new[idx].rotation = [0.0, 0.0, round(rng.uniform(0, 360), 1)]
-            return new, {"type": "pose", "object_id": target.id,
-                         "detail": {"from": old_pos, "to": new[idx].position}}
+        r = rng.uniform(POSE_MIN_DELTA, max_delta)
+        nx = round(min(max(target.position[0] + r * math.cos(ang), box["x_min"]), box["x_max"]), 3)
+        ny = round(min(max(target.position[1] + r * math.sin(ang), box["y_min"]), box["y_max"]), 3)
+        # clamping to the box edge can shrink the realized move below the minimum;
+        # require the ACTUAL displacement to still meet pose_min_delta (so a pose
+        # edit is always a meaningful translation, never a near-null).
+        realized = math.hypot(nx - target.position[0], ny - target.position[1])
+        if realized < POSE_MIN_DELTA - 1e-6:
+            continue
+        if not _sep_ok(nx, ny, target.size, others):
+            continue
+        if not _visible(nx, ny, target.size, target.shape):
+            continue
+        new = [Obj(**asdict(o)) for o in objs]
+        old_pos = list(new[idx].position)
+        new[idx].position = [nx, ny, 0.0]
+        if rotate and target.shape != "sphere":
+            new[idx].rotation = [0.0, 0.0, round(rng.uniform(0, 360), 1)]
+        return new, {"type": "pose", "object_id": target.id,
+                     "detail": {"from": old_pos, "to": new[idx].position}}
     return None
 
 
@@ -191,13 +267,17 @@ def edit_attribute(objs, rng, id_counter):
     # small object into a large one would silently overlap its neighbors). We build
     # the set of valid attribute kinds for this target, then pick among them.
     valid = ["color", "material"]
-    cur_is_large = abs(target.size - SIZES["large"]) < 1e-6
-    new_size = SIZES["small"] if cur_is_large else SIZES["large"]
+    size_names = list(SIZES.keys())
+    cur_name = min(size_names, key=lambda n: abs(SIZES[n] - target.size))
+    candidates = [SIZES[n] for n in size_names if n != cur_name]
+    new_size = rng.choice(candidates)
     size_ok = all(
         math.hypot(target.position[0] - o.position[0],
                    target.position[1] - o.position[1]) >= _min_sep(new_size, o.size)
         for o in others)
-    if size_ok:
+    # A larger object is also taller, so it can clip the top of the frame even if
+    # the base was fine. Require the grown object to still project fully in-frame.
+    if size_ok and _visible(target.position[0], target.position[1], new_size, target.shape):
         valid.append("size")
 
     attr = rng.choice(valid)
@@ -217,7 +297,9 @@ def edit_attribute(objs, rng, id_counter):
                  "detail": {"attr": attr, "from": old, "to": val}}
 
 
-def edit_add(objs, rng, id_counter, n_max=10):
+def edit_add(objs, rng, id_counter, n_max=None):
+    if n_max is None:
+        n_max = CONFIG["scene"]["n_max"] if CONFIG else 10
     if len(objs) >= n_max:
         return None
     o = _new_object(objs, rng, oid=f"o{id_counter[0]}")
@@ -228,7 +310,9 @@ def edit_add(objs, rng, id_counter, n_max=10):
     return new, {"type": "add", "object_id": o.id, "detail": {"shape": o.shape, "color": o.color}}
 
 
-def edit_remove(objs, rng, id_counter, n_min=3):
+def edit_remove(objs, rng, id_counter, n_min=None):
+    if n_min is None:
+        n_min = CONFIG["scene"]["n_min"] if CONFIG else 3
     if len(objs) <= n_min:
         return None
     idx = rng.randrange(len(objs))
@@ -308,23 +392,37 @@ def _assign_splits(traj_ids, traj_signatures, split_sizes, base_seed):
 def build_plan(args) -> dict:
     edit_types = list(args.edit_weights.keys())
     weights = list(args.edit_weights.values())
+    sc_cfg = CONFIG["scene"]
+    n_min, n_max = sc_cfg["n_min"], sc_cfg["n_max"]
+    traj_min, traj_max = sc_cfg["traj_min"], sc_cfg["traj_max"]
 
     frames = []          # flat list of frame dicts
     pairs = []           # pair dicts
     traj_signatures = {} # traj_id -> set of scene signatures
+    traj_records = []    # per-trajectory provenance (length, edit sequence, ...)
     traj_ids = []
 
     traj_id = 0
+    pbar = _progress(range(args.n_trajectories), total=args.n_trajectories,
+                     desc="sampling trajectories")
+    pbar_iter = iter(pbar)
+    log.info("sampling %d trajectories (objects %d-%d, traj_len %d-%d)",
+             args.n_trajectories, n_min, n_max, traj_min, traj_max)
     while traj_id < args.n_trajectories:
+        # advance the bar once per trajectory id consumed
+        try:
+            next(pbar_iter)
+        except StopIteration:
+            pass
         # Per-trajectory derived seed: trajectories are independent and any one
         # can be regenerated in isolation (reproducible split slices).
         rng = random.Random(args.seed + traj_id)
         id_counter = [0]
-        objs = _initial_scene(rng, args.n_min, args.n_max, id_counter)
-        if len(objs) < args.n_min:
+        objs = _initial_scene(rng, n_min, n_max, id_counter)
+        if len(objs) < n_min:
             traj_id += 1
             continue  # placement failed badly; skip this id (keep ids stable)
-        traj_len = rng.randint(args.traj_min, args.traj_max)
+        traj_len = rng.randint(traj_min, traj_max)
 
         sigs = set()
         traj_frames = []
@@ -342,6 +440,8 @@ def build_plan(args) -> dict:
 
         f = 1
         attempts = 0
+        edit_seq = []
+        prev_edit_type = "init"          # init frame precedes the first edit; not null
         while f < traj_len and attempts < traj_len * 10:
             attempts += 1
             etype = rng.choices(edit_types, weights=weights, k=1)[0]
@@ -350,9 +450,16 @@ def build_plan(args) -> dict:
                 continue
             new_objs, rec = result
             obj_dicts = [o.to_scene_object() for o in new_objs]
-            scene_id = f"t{traj_id:06d}_f{f:03d}"
             sig = scene_signature(obj_dicts)
+            # No consecutive nulls: a null is a probe OF a real state, so it must
+            # follow a non-null. (init counts as non-null, so a leading null is OK.)
+            if rec["type"] == "null" and prev_edit_type == "null":
+                continue
+            # No within-trajectory revisits by a non-null edit (null is exempt).
+            if rec["type"] != "null" and sig in sigs:
+                continue
             sigs.add(sig)
+            scene_id = f"t{traj_id:06d}_f{f:03d}"
             traj_frames.append({
                 "scene_id": scene_id, "traj_id": traj_id, "frame_index": f,
                 "objects": obj_dicts, "signature": sig, "edit": rec,
@@ -362,6 +469,8 @@ def build_plan(args) -> dict:
                 "scene_id_a": prev_scene_id, "scene_id_b": scene_id,
                 "edit": rec,
             })
+            edit_seq.append(rec["type"])
+            prev_edit_type = rec["type"]   # update ONLY on an accepted frame
             objs = new_objs
             prev_scene_id = scene_id
             f += 1
@@ -369,6 +478,13 @@ def build_plan(args) -> dict:
         frames.extend(traj_frames)
         pairs.extend(traj_pairs)
         traj_signatures[traj_id] = sigs
+        traj_records.append({
+            "traj_id": traj_id,
+            "length": len(traj_frames),
+            "n_objects_start": len(init_objs),
+            "edit_sequence": edit_seq,
+            "n_unique_scenes": len(sigs),
+        })
         traj_ids.append(traj_id)
         traj_id += 1
 
@@ -379,6 +495,8 @@ def build_plan(args) -> dict:
         fr["split"] = assignment[fr["traj_id"]]
     for pr in pairs:
         pr["split"] = assignment[pr["traj_id"]]
+    for rec in traj_records:
+        rec["split"] = assignment[rec["traj_id"]]
 
     return {
         "meta": {
@@ -394,6 +512,7 @@ def build_plan(args) -> dict:
         },
         "frames": frames,
         "pairs": pairs,
+        "trajectories": traj_records,
     }
 
 
@@ -433,9 +552,54 @@ def verify_no_leak(plan):
                 d = math.hypot(oi["position"][0] - oj["position"][0],
                                oi["position"][1] - oj["position"][1])
                 need = _min_sep(oi["size"], oj["size"])
-                assert d >= need - 1e-6, (
+                # positions are stored rounded to 3dp, so allow a small tolerance
+                # above the rounding error (~5e-4) before flagging a real overlap.
+                assert d >= need - 2e-3, (
                     f"overlap in {fr['scene_id']}: objects {oi['id']},{oj['id']} "
-                    f"dist={d:.3f} < required {need:.3f}")
+                    f"dist={d:.4f} < required {need:.4f}")
+
+    # 5. every object projects fully inside the camera frame (no clipped objects).
+    if CAMERA is not None:
+        for fr in frames:
+            for o in fr["objects"]:
+                assert CAMERA.object_fully_visible(
+                    o["position"][0], o["position"][1], o["size"], o["shape"]), (
+                    f"object {o['id']} in {fr['scene_id']} is not fully in frame")
+
+    # 6. no within-trajectory scene revisit by a non-null edit: walking each
+    #    trajectory in frame order, a non-null frame's signature must be new.
+    by_traj = {}
+    for fr in frames:
+        by_traj.setdefault(fr["traj_id"], []).append(fr)
+    for tid, frs in by_traj.items():
+        frs.sort(key=lambda f: f["frame_index"])
+        seen = set()
+        for fr in frs:
+            etype = fr["edit"]["type"]
+            if etype in ("init", "null"):
+                seen.add(fr["signature"])
+                continue
+            assert fr["signature"] not in seen, (
+                f"trajectory {tid} revisits scene {fr['signature']} via "
+                f"non-null edit at {fr['scene_id']}")
+            seen.add(fr["signature"])
+
+    # 7. spheres carry no rotation (visually meaningless).
+    for fr in frames:
+        for o in fr["objects"]:
+            if o["shape"] == "sphere":
+                assert all(abs(v) < 1e-9 for v in o["rotation"]), (
+                    f"sphere {o['id']} in {fr['scene_id']} has nonzero rotation")
+
+    # 8. pose edits are meaningful translations (>= pose_min_delta after clamping).
+    pmin = CONFIG["scene"].get("pose_min_delta", 0.0) if CONFIG else 0.0
+    for fr in frames:
+        e = fr["edit"]
+        if e["type"] == "pose":
+            a, b = e["detail"]["from"], e["detail"]["to"]
+            d = math.hypot(a[0] - b[0], a[1] - b[1])
+            assert d >= pmin - 2e-3, (
+                f"pose edit in {fr['scene_id']} too small: {d:.3f} < {pmin}")
     return True
 
 
@@ -459,31 +623,46 @@ def parse_splits(s: str) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=None,
+                    help="path to config.yaml (default: repo config.yaml or $STROP_CONFIG)")
     ap.add_argument("--out", default="plan.json")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--n-trajectories", type=int, default=2000)
-    ap.add_argument("--traj-min", type=int, default=4)
-    ap.add_argument("--traj-max", type=int, default=8)
-    ap.add_argument("--n-min", type=int, default=3)
-    ap.add_argument("--n-max", type=int, default=10)
-    ap.add_argument("--edit-weights",
-                    default="null:0.15,pose:0.40,attribute:0.25,add:0.10,remove:0.10")
-    ap.add_argument("--split-sizes", default="train:0.8,val:0.1,test:0.1",
-                    help="trajectory-level split proportions, e.g. "
-                         "'train:0.8,val:0.1,test:0.1'")
+    # Optional overrides; if omitted, values come from the config file.
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--n-trajectories", type=int, default=None)
+    ap.add_argument("--edit-weights", default=None,
+                    help="override config, e.g. 'null:0.15,pose:0.40,...'")
+    ap.add_argument("--split-sizes", default=None,
+                    help="override config, e.g. 'train:0.8,val:0.1,test:0.1'")
+    ap.add_argument("--log", default=None, help="optional logfile for progress")
     args = ap.parse_args()
-    args.edit_weights = parse_weights(args.edit_weights)
-    args.split_sizes = parse_splits(args.split_sizes)
+
+    setup_logging(args.log)
+    cfg = sc.load_config(args.config)
+    configure(cfg)
+
+    # resolve runtime knobs: CLI > config
+    args.seed = cfg["seed"] if args.seed is None else args.seed
+    args.n_trajectories = (cfg["n_trajectories"] if args.n_trajectories is None
+                           else args.n_trajectories)
+    args.edit_weights = (dict(cfg["edit_weights"]) if args.edit_weights is None
+                         else parse_weights(args.edit_weights))
+    args.split_sizes = (dict(cfg["splits"]) if args.split_sizes is None
+                        else parse_splits(args.split_sizes))
 
     plan = build_plan(args)
-    verify_no_leak(plan)  # raises if any leak path is open
+    # snapshot the config used into the plan for provenance
+    plan["meta"]["config"] = cfg
+    log.info("verifying plan (leak / overlap / visibility / no-revisit / sphere-rot)")
+    verify_no_leak(plan)  # raises on any violation
     with open(args.out, "w") as fh:
         json.dump(plan, fh)
     m = plan["meta"]
+    log.info("wrote %s: %d frames, %d pairs, %d trajectories",
+             args.out, m["n_frames"], m["n_pairs"], m["n_trajectories"])
+    log.info("split traj counts: %s", m["split_traj_counts"])
     print(f"wrote {args.out}: {m['n_frames']} frames, {m['n_pairs']} pairs, "
           f"{m['n_trajectories']} trajectories")
     print("split traj counts:", m["split_traj_counts"])
-    # frame/pair counts per split + edit histogram
     from collections import Counter
     fsplit = Counter(fr["split"] for fr in plan["frames"])
     psplit = Counter(pr["split"] for pr in plan["pairs"])
@@ -491,7 +670,11 @@ def main():
     print("pairs per split:", dict(psplit))
     hist = Counter(p["edit"]["type"] for p in plan["pairs"])
     print("pair edit histogram:", dict(hist))
-    print("leak check: PASSED")
+    print("leak + overlap + visibility checks: PASSED")
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

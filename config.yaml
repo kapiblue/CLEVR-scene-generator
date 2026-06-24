@@ -1,0 +1,92 @@
+# Central configuration for the STROP CLEVR transition dataset.
+# Read by BOTH dataset/sampler.py (geometry, visibility, splits) and
+# dataset/render_dataset.py (camera, render settings), so they can never diverge.
+
+# --- object attribute vocabulary (must match renderer templates) ---
+attributes:
+  # name -> linear RGBA. The renderer reads these directly (no separate hardcoded
+  # color map), so adding a color is a one-place edit here. Keep colors perceptually
+  # DISTINCT (not a fine gradient) so the dedup signature and attribute analyses stay
+  # meaningful.
+  colors:
+    gray:    [0.345, 0.345, 0.345, 1.0]
+    red:     [0.682, 0.118, 0.118, 1.0]
+    blue:    [0.169, 0.224, 0.643, 1.0]
+    green:   [0.129, 0.443, 0.231, 1.0]
+    brown:   [0.345, 0.227, 0.133, 1.0]
+    purple:  [0.322, 0.180, 0.435, 1.0]
+    cyan:    [0.169, 0.541, 0.659, 1.0]
+    yellow:  [0.686, 0.655, 0.141, 1.0]
+    orange:  [0.788, 0.408, 0.118, 1.0]
+    pink:    [0.792, 0.380, 0.561, 1.0]
+    olive:   [0.450, 0.451, 0.141, 1.0]
+    teal:    [0.122, 0.471, 0.470, 1.0]
+  shapes:   [cube, sphere, cylinder]
+  materials: [Metal, Rubber]
+  # name -> scale (the renderer multiplies meshes by this; cubes by size/sqrt(2)).
+  # Lower "large" to shrink the biggest objects.
+  sizes:
+    small: 0.5
+    medium: 0.65
+    large: 0.8
+
+# --- scene generation ---
+scene:
+  n_min: 1            # min objects per scene (1 = allow truly simple scenes)
+  n_max: 7            # max objects per scene
+  traj_min: 4         # min frames per trajectory
+  traj_max: 8         # max frames per trajectory
+  # size-aware non-overlap: dist(a,b) >= radius(a)+radius(b)+sep_margin
+  sep_margin: 0.35
+  pose_min_delta: 0.4 # min per-step displacement for a pose edit (avoid tiny jitters)
+  pose_max_delta: 1.2 # max per-step displacement for a pose edit (larger translations)
+  max_placement_tries: 200
+  sig_pos_grid: 0.5   # position quantization for the dedup signature only
+
+# --- placement search box (x,y on the ground plane). A coarse prior; the real
+#     constraint is the camera-visibility test below, which rejects anything that
+#     would clip. Keep this a bit larger than the visible region. ---
+placement_box:
+  x_min: -4.0
+  x_max:  4.0
+  y_min: -4.0
+  y_max:  4.0
+
+# --- camera: extrinsics from renderer_adapter; intrinsics are Blender defaults
+#     (50mm lens, 36mm sensor) made explicit so the visibility test and the render
+#     use identical optics. ---
+camera:
+  location: [7.48113, -6.50764, 5.34367]
+  rotation_euler: [1.10932, 0.01082, 0.81493]   # radians, xyz
+  resolution: [320, 240]
+  lens_mm: 50.0
+  sensor_width_mm: 36.0
+  # Visibility margin in NDC: require projected object extent within [-(1-m), 1-m].
+  # Larger -> objects kept further from the frame edge.
+  visibility_margin: 0.06
+
+# --- edit-type sampling weights (pairs). NOTE: "null" is quoted because the bare
+#     word null is YAML's null literal and would parse as None. ---
+edit_weights:
+  "null": 0.15
+  pose: 0.40
+  attribute: 0.25
+  add: 0.10
+  remove: 0.10
+
+# --- trajectory-level split proportions ---
+splits:
+  train: 0.8
+  val: 0.1
+  test: 0.1
+
+# --- rendering ---
+render:
+  samples: 512          # Cycles samples; lower = faster + noisier
+  seed: 12345           # base seed; identical scene content -> identical render
+  jitter_render_noise: false  # set true ONLY to measure render noise (null floor)
+
+# --- top-level ---
+seed: 0                 # sampler RNG base seed
+n_trajectories: 2000
+rotation_unit: degrees

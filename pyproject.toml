@@ -1,0 +1,36 @@
+[project]
+name = "strop-clevr-dataset"
+version = "0.1.0"
+description = "Paired CLEVR-style transition dataset renderer for STROP temporal-consistency experiments"
+readme = "README.md"
+# BlenderProc 2.8.0 runs your script inside Blender 4.2.1's bundled Python (3.11).
+# The launcher + the sampler import under your venv's Python, which can be newer.
+# 3.11 keeps the venv aligned with Blender's interpreter and avoids surprises.
+requires-python = ">=3.11,<3.13"
+
+dependencies = [
+    # BlenderProc is a thin CLI launcher; it downloads/manages its own Blender and
+    # installs the heavy render deps (numpy, matplotlib, h5py, ...) into Blender's
+    # python on first `blenderproc run`. We only pin the launcher here.
+    "blenderproc==2.8.0",
+    # Imported by dataset/render_dataset.py and src/renderer_adapter.py on the host
+    # side AND needed inside Blender (BlenderProc installs its own copy there too).
+    "scipy>=1.13,<2",
+    "pillow>=10.4,<12",
+    # Convenience for the (separate) Stage 0 analysis; harmless in the venv.
+    "numpy>=1.26,<3",
+    # progress bars (renderer + sampler); both degrade gracefully if absent.
+    "tqdm>=4.66",
+]
+
+[dependency-groups]
+# Stage 0 / eval extras. Install with: uv sync --group analysis
+analysis = [
+    "torch>=2.3",
+    "matplotlib>=3.8",
+]
+
+[tool.uv]
+# Blender wheels are large and BlenderProc fetches Blender itself out-of-band;
+# nothing special needed here, but keep the lock strict.
+package = false
