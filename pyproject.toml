@@ -21,6 +21,7 @@ dependencies = [
     "numpy>=1.26,<3",
     # progress bars (renderer + sampler); both degrade gracefully if absent.
     "tqdm>=4.66",
+    "matplotlib>=3.11.0",
 ]
 
 [dependency-groups]

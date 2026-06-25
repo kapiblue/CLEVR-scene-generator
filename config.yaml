@@ -34,7 +34,7 @@ attributes:
 scene:
   n_min: 1            # min objects per scene (1 = allow truly simple scenes)
   n_max: 7            # max objects per scene
-  traj_min: 4         # min frames per trajectory
+  traj_min: 5         # min frames per trajectory
   traj_max: 8         # max frames per trajectory
   # size-aware non-overlap: dist(a,b) >= radius(a)+radius(b)+sep_margin
   sep_margin: 0.35
@@ -68,17 +68,17 @@ camera:
 # --- edit-type sampling weights (pairs). NOTE: "null" is quoted because the bare
 #     word null is YAML's null literal and would parse as None. ---
 edit_weights:
-  "null": 0.15
+  "null": 0.10
   pose: 0.40
-  attribute: 0.25
+  attribute: 0.30
   add: 0.10
   remove: 0.10
 
 # --- trajectory-level split proportions ---
 splits:
-  train: 0.8
-  val: 0.1
-  test: 0.1
+  train: 0.7
+  val: 0.15
+  test: 0.15
 
 # --- rendering ---
 render:
