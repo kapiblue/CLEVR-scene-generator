@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sys
 
 import bpy
@@ -290,10 +291,21 @@ def main():
     setup_engine(samples)                          # engine config survives clean_up
 
     frames = plan["frames"]
+
+    # For null pairs: frame B is identical to frame A, so we can copy A's PNG
+    # instead of re-rendering. Build a lookup: scene_id_b -> scene_id_a for all
+    # null-edit pairs. The source frame must be rendered first; because the sampler
+    # never emits consecutive nulls and always precedes a null with its non-null
+    # parent, plan["frames"] is already in the right order for this to work.
+    null_source: dict = {}
+    for pr in plan.get("pairs", []):
+        if pr["edit"]["type"] == "null":
+            null_source[pr["scene_id_b"]] = pr["scene_id_a"]
+
     # determine the slice this process will render (for the progress bar total)
     end = len(frames) if args.limit < 0 else min(len(frames), args.start + args.limit)
     slice_total = max(0, end - args.start)
-    rendered = skipped = 0
+    rendered = skipped = symlinked = 0
     bar = _progress(range(slice_total), total=slice_total, desc="rendering")
     bar_iter = iter(bar)
     for i, frame in enumerate(frames):
@@ -314,32 +326,9 @@ def main():
             skipped += 1
             continue
 
-        bproc.clean_up(clean_up_camera=True)       # wipe scene contents, keep process
-
-        # Materials must be (re)loaded AFTER clean_up each frame: clean_up frees
-        # datablocks, so materials loaded once before the loop become dangling
-        # StructRNA references. Fresh load -> always-live datablocks.
-        base_metal, base_rubber = load_base_materials(args.templates)
-
-        # deterministic per-frame seed: identical objects -> identical render,
-        # unless we explicitly want to measure render noise. Uses hashlib (NOT
-        # the salted built-in hash()) so identical content yields the same seed
-        # across runs and machines.
-        if jitter:
-            seed = (base_seed + i) & 0x7FFFFFFF
-        else:
-            blob = json.dumps(frame["objects"], sort_keys=True).encode()
-            content_hash = int(hashlib.sha1(blob).hexdigest()[:8], 16)
-            seed = (base_seed + content_hash) & 0x7FFFFFFF
-        try:
-            bpy.context.scene.cycles.seed = seed
-        except Exception:
-            pass
-
-        build_scene(frame["objects"], args.templates, base_metal, base_rubber,
-                    cam_cfg, color_map, rotation_unit)
-        data = bproc.renderer.render()
-
+        # Null pairs: copy source PNG instead of re-rendering (the scene is
+        # bit-for-bit identical; re-rendering wastes GPU time and risks subtle
+        # non-determinism from Blender internal state between calls).
         scene_request = {
             "scene_id": scene_id,
             "object_rotation_unit": rotation_unit,
@@ -349,6 +338,51 @@ def main():
             "split": frame.get("split"),
             "edit": frame["edit"],
         }
+        if scene_id in null_source:
+            src_id = null_source[scene_id]
+            src_img = os.path.join(sp_dir, f"{src_id}.png")
+            if os.path.exists(src_img):
+                shutil.copy2(src_img, img_path)
+                with open(meta_path, "w") as fh:
+                    json.dump(scene_request, fh, indent=2)
+                symlinked += 1
+                if symlinked % 50 == 0:
+                    log.info("copied %d null pairs (skipped %d) last=%s",
+                             symlinked, skipped, scene_id)
+                continue
+            # source not yet rendered (shouldn't happen given plan ordering, but
+            # fall through to render normally rather than silently drop the frame)
+            log.warning("null source %s not found for %s; rendering instead",
+                        src_id, scene_id)
+
+        bproc.clean_up(clean_up_camera=True)       # wipe scene contents, keep process
+
+        # Materials must be (re)loaded AFTER clean_up each frame: clean_up frees
+        # datablocks, so materials loaded once before the loop become dangling
+        # StructRNA references. Fresh load -> always-live datablocks.
+        base_metal, base_rubber = load_base_materials(args.templates)
+
+        # Seed Cycles on traj_id (not object content) so every frame in the same
+        # trajectory uses the same RNG sequence. Cycles seeds each pixel as
+        # hash(global_seed, x, y, sample); with the same global seed, pixels whose
+        # geometry is unchanged between A and B get bit-identical samples and
+        # therefore bit-identical output. Only the edited object's pixels differ.
+        # (Previously seeding on the object-content hash meant every non-null pair
+        # had a different seed per frame, flooding the background with noise.)
+        if jitter:
+            seed = (base_seed + i) & 0x7FFFFFFF
+        else:
+            traj_hash = int(hashlib.sha1(str(frame["traj_id"]).encode()).hexdigest()[:8], 16)
+            seed = (base_seed + traj_hash) & 0x7FFFFFFF
+        try:
+            bpy.context.scene.cycles.seed = seed
+        except Exception:
+            pass
+
+        build_scene(frame["objects"], args.templates, base_metal, base_rubber,
+                    cam_cfg, color_map, rotation_unit)
+        data = bproc.renderer.render()
+
         with open(meta_path, "w") as fh:
             json.dump(scene_request, fh, indent=2)
 
@@ -356,12 +390,13 @@ def main():
             Image.fromarray(data["colors"][0]).save(img_path)
         rendered += 1
         if rendered % 50 == 0:
-            log.info("rendered %d (skipped %d) last=%s", rendered, skipped, scene_id)
+            log.info("rendered %d (skipped %d, copied %d null) last=%s",
+                     rendered, skipped, symlinked, scene_id)
 
-    log.info("DONE run_dir=%s rendered=%d skipped=%d total_frames=%d",
-             run_dir, rendered, skipped, len(frames))
+    log.info("DONE run_dir=%s rendered=%d skipped=%d null_copied=%d total_frames=%d",
+             run_dir, rendered, skipped, symlinked, len(frames))
     print(f"DONE: run_dir={run_dir} rendered={rendered} skipped={skipped} "
-          f"total_frames={len(frames)}")
+          f"null_copied={symlinked} total_frames={len(frames)}")
 
 
 if __name__ == "__main__":
