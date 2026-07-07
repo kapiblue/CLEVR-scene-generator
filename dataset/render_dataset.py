@@ -83,12 +83,18 @@ def get_args():
                     help="render at most N frames (debug)")
     ap.add_argument("--start", type=int, default=0,
                     help="skip the first N frames (sharding)")
+    ap.add_argument("--cpu-only", action="store_true",
+                    help="force CPU rendering (disables OPTIX/CUDA; useful for diagnosing GPU issues)")
     return ap.parse_args()
 
 
-def setup_engine(samples):
+def setup_engine(samples, use_cpu_only=False):
     """One-time engine/render config. These settings survive bproc.clean_up()."""
     bproc.renderer.set_max_amount_of_samples(samples)
+    bproc.renderer.set_output_format("PNG")
+    if use_cpu_only:
+        bproc.renderer.set_render_devices(use_only_cpu=True)
+        log.info("CPU-only rendering enabled (OPTIX/CUDA disabled)")
     bpy.context.scene.cycles.blur_glossy = 2.0
     bpy.context.scene.cycles.transparent_min_bounces = 8
     bpy.context.scene.cycles.transparent_max_bounces = 8
@@ -288,7 +294,7 @@ def main():
         }, fh, indent=2)
 
     bproc.init()                                   # <-- exactly once
-    setup_engine(samples)                          # engine config survives clean_up
+    setup_engine(samples, use_cpu_only=args.cpu_only)  # engine config survives clean_up
 
     frames = plan["frames"]
 
@@ -381,13 +387,21 @@ def main():
 
         build_scene(frame["objects"], args.templates, base_metal, base_rubber,
                     cam_cfg, color_map, rotation_unit)
-        data = bproc.renderer.render()
+        try:
+            data = bproc.renderer.render()
+        except Exception:
+            log.exception("render FAILED for frame %s (i=%d) — see traceback above; "
+                          "re-run with --cpu-only to test without OPTIX", scene_id, i)
+            raise
 
         with open(meta_path, "w") as fh:
             json.dump(scene_request, fh, indent=2)
 
         if data and "colors" in data and len(data["colors"]) > 0:
             Image.fromarray(data["colors"][0]).save(img_path)
+        else:
+            log.warning("render returned no color data for frame %s (data keys: %s)",
+                        scene_id, list(data.keys()) if data else "empty")
         rendered += 1
         if rendered % 50 == 0:
             log.info("rendered %d (skipped %d, copied %d null) last=%s",

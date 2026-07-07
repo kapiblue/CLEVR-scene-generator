@@ -3,7 +3,7 @@
 #
 # One-time setup:
 #   uv sync
-#   uv run blenderproc quickstart   # downloads Blender 4.2.1 once
+#   uv run blenderproc quickstart --custom-blender-path "${ROOT}/blender-4.2.1-linux-x64/blender"
 #
 # All scene/camera/render parameters live in config.yaml.
 #
@@ -15,6 +15,7 @@
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLENDER="${ROOT}/blender-4.2.1-linux-x64/"
 OUT="${ROOT}/output"
 CONFIG="${STROP_CONFIG:-${ROOT}/config.yaml}"
 mkdir -p "${OUT}"
@@ -30,8 +31,11 @@ case "${1:-}" in
 
   render)
     # camera/samples/seed all come from the plan's embedded config.
-    uv run blenderproc run dataset/render_dataset.py -- \
-      --plan "${OUT}/plan.json" --out "${OUT}/data"
+    # Pass --cpu-only to disable OPTIX/CUDA (useful if GPU rendering silently fails).
+    EXTRA=""
+    [ "${2:-}" = "--cpu-only" ] && EXTRA="--cpu-only"
+    uv run blenderproc run --custom-blender-path "${BLENDER}" dataset/render_dataset.py -- \
+      --plan "${OUT}/plan.json" --out "${OUT}/data" ${EXTRA}
     ;;
 
   render-shard)
@@ -41,7 +45,7 @@ case "${1:-}" in
     START=$(( SHARD * PER ))
     # NOTE: shards must share ONE run dir. Create it once, pass via --run-dir.
     : "${RUN_DIR:?set RUN_DIR to a shared run directory for all shards, e.g. output/data/run_manual}"
-    uv run blenderproc run dataset/render_dataset.py -- \
+    uv run blenderproc run --custom-blender-path "${BLENDER}" dataset/render_dataset.py -- \
       --plan "${OUT}/plan.json" --out "${OUT}/data" --run-dir "${RUN_DIR}" \
       --start "${START}" --limit "${PER}"
     ;;
@@ -49,7 +53,7 @@ case "${1:-}" in
   null)
     uv run python dataset/make_null_plan.py --config "${CONFIG}" \
       --out "${OUT}/null_plan.json" --repeats 8
-    uv run blenderproc run dataset/render_dataset.py -- \
+    uv run blenderproc run --custom-blender-path "${BLENDER}" dataset/render_dataset.py -- \
       --plan "${OUT}/null_plan.json" --out "${OUT}/data_null" --jitter-render-noise
     echo "Now run the Stage 0 noise analysis on the new run dir under ${OUT}/data_null/."
     ;;
